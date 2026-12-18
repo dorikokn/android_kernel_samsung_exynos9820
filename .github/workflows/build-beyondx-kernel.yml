@@ -36,15 +36,24 @@ jobs:
       - name: Checkout workflow repo
         uses: actions/checkout@v4
 
-      - name: Checkout kernel source (non-root)
+      - name: Checkout & neutralize KSU locally
         run: |
           if [ -n "${{ github.event.inputs.kernel_ref }}" ]; then
             git clone --depth=1 --branch "${{ github.event.inputs.kernel_ref }}" "${{ github.event.inputs.kernel_repo }}" kernel_src
           else
             git clone --depth=1 "${{ github.event.inputs.kernel_repo }}" kernel_src
           fi
-          rm -rf kernel_src/KernelSU kernel_src/KernelSU-Next kernel_src/.git/modules/KernelSU* || true
-          git config --file kernel_src/.gitmodules --remove-section submodule.KernelSU-Next 2>/dev/null || true
+          cd kernel_src
+          rm -rf KernelSU KernelSU-Next drivers/kernelsu .git/modules/KernelSU* .git/modules/KazeSU* || true
+          rm -f .gitmodules || true
+          if [ -f drivers/Kconfig ]; then
+            python3 - << 'PY'
+          p = "drivers/Kconfig"
+          s = open(p, "r", errors="ignore").read()
+          s = s.replace('source "drivers/kernelsu/Kconfig"', '# disabled kernelsu Kconfig')
+          open(p, "w").write(s)
+          PY
+          fi
 
       - name: Free disk space & check RAM
         run: |
@@ -63,9 +72,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: beyondx-image-ccache-${{ github.event.inputs.defconfig }}-${{ github.run_id }}
+          key: beyondx-image-v3-${{ github.event.inputs.defconfig }}-${{ github.run_id }}
           restore-keys: |
-            beyondx-image-ccache-${{ github.event.inputs.defconfig }}-
+            beyondx-image-v3-${{ github.event.inputs.defconfig }}-
 
       - name: Configure environment
         run: |
@@ -94,13 +103,9 @@ jobs:
             ls -la arch/arm64/configs | grep -iE "beyond|9820|exynos|d2|crown|star" || true
             exit 1
           fi
-          if grep -q "drivers/kernelsu/Kconfig" drivers/Kconfig 2>/dev/null && [ ! -e "drivers/kernelsu/Kconfig" ]; then
-            mkdir -p drivers/kernelsu
-            : > drivers/kernelsu/Kconfig
-          fi
           make -j"$JOBS" O=out "$DEFCONFIG"
           ./scripts/config --file out/.config \
-            -d KSU -d KSU_MANUAL_HOOK -d KSU_DEBUG \
+            -d KSU -d KSU_MANUAL_HOOK -d KSU_DEBUG -d KAZESU \
             -d DEBUG_FS -d FTRACE_SYSCALLS -d PROVE_LOCKING -d SCHED_DEBUG \
             -d SLUB_DEBUG_ON -d PAGE_OWNER -d DEBUG_KMEMLEAK \
             -e ZRAM -e ZSMALLOC || true
@@ -108,8 +113,8 @@ jobs:
             ./scripts/config --file out/.config -d KPROBES || true
           fi
           make -j"$JOBS" O=out olddefconfig
-          if grep -qE "CONFIG_KSU=y|CONFIG_KSU_MANUAL_HOOK=y" out/.config; then
-            echo "FAIL: KSU van bat trong .config"
+          if grep -qE "CONFIG_KSU=y|CONFIG_KSU_MANUAL_HOOK=y|CONFIG_KAZESU=y" out/.config; then
+            echo "FAIL: KSU/KazeSU van bat trong .config"
             exit 1
           fi
 
