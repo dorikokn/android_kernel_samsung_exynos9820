@@ -1,4 +1,4 @@
-name: Build AOSP Kernel Clean (beyondx)
+name: Build AOSP Kernel Image Clean (beyondx)
 
 on:
   workflow_dispatch:
@@ -15,10 +15,6 @@ on:
         description: "Defconfig trong arch/arm64/configs/"
         required: true
         default: "exynos9820-beyondx_defconfig"
-      anykernel_repo:
-        description: "Repo AnyKernel3 dong goi zip"
-        required: true
-        default: "https://github.com/osm0sis/AnyKernel3.git"
       disable_kprobes:
         description: "Tat KPROBES (true/false)"
         required: true
@@ -29,7 +25,7 @@ on:
         default: "4"
 
 concurrency:
-  group: beyondx-kernel-${{ github.event.inputs.defconfig }}
+  group: beyondx-image-${{ github.event.inputs.defconfig }}
   cancel-in-progress: true
 
 jobs:
@@ -67,9 +63,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: beyondx-ccache-${{ github.event.inputs.defconfig }}-${{ github.run_id }}
+          key: beyondx-image-ccache-${{ github.event.inputs.defconfig }}-${{ github.run_id }}
           restore-keys: |
-            beyondx-ccache-${{ github.event.inputs.defconfig }}-
+            beyondx-image-ccache-${{ github.event.inputs.defconfig }}-
 
       - name: Configure environment
         run: |
@@ -83,7 +79,7 @@ jobs:
           echo "ARCH=arm64" >> "$GITHUB_ENV"
           echo "SUBARCH=arm64" >> "$GITHUB_ENV"
           echo "KBUILD_BUILD_USER=aosp" >> "$GITHUB_ENV"
-          echo "KBUILD_BUILD_HOST=beyondx-clean" >> "$GITHUB_ENV"
+          echo "KBUILD_BUILD_HOST=beyondx-image" >> "$GITHUB_ENV"
           echo "CCACHE_DIR=$HOME/.cache/ccache" >> "$GITHUB_ENV"
           echo "CCACHE_MAXSIZE=2G" >> "$GITHUB_ENV"
           echo "KCFLAGS=-O2" >> "$GITHUB_ENV"
@@ -119,35 +115,18 @@ jobs:
           make -j"$JOBS" O=out LLVM=1 LLVM_IAS=1 || make -j"$JOBS" O=out CROSS_COMPILE=aarch64-linux-gnu-
           ccache -s || true
 
-      - name: Package AnyKernel3 zip
+      - name: Collect Image artifact
         run: |
           IMAGE="kernel_src/out/arch/arm64/boot/Image"
           [ -f "$IMAGE" ] || { echo "Thieu Image"; exit 1; }
-          git clone --depth=1 "${{ github.event.inputs.anykernel_repo }}" ak3
-          cp "$IMAGE" ak3/Image
-          rm -rf kernel_src/out
-          cat << 'EOF' > ak3/zram1g.sh
-#!/system/bin/sh
-if [ -e /sys/block/zram0/disksize ]; then
-  swapoff /dev/block/zram0 2>/dev/null || true
-  echo 1 > /sys/block/zram0/reset 2>/dev/null || true
-  echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true
-  echo 1073741824 > /sys/block/zram0/disksize
-  mkswap /dev/block/zram0 2>/dev/null || true
-  swapon /dev/block/zram0 2>/dev/null || true
-fi
-EOF
-          chmod 755 ak3/zram1g.sh
-          cd ak3
-          sed -i 's/do.devicecheck=.*/do.devicecheck=0/' anykernel.sh || true
-          zip -r9 "../AOSP-Kernel-beyondx-clean-zram1g.zip" . -x '*.git*'
-          cd ..
-          ls -lh AOSP-Kernel-beyondx-clean-zram1g.zip
+          mkdir -p dist
+          cp "$IMAGE" dist/Image
+          ls -lh dist/Image
 
-      - name: Upload artifact
+      - name: Upload Image artifact
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: AOSP-Kernel-beyondx-clean-zram1g
-          path: AOSP-Kernel-beyondx-clean-zram1g.zip
+          name: beyondx-kernel-Image
+          path: dist/Image
           retention-days: 7
