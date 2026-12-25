@@ -10,7 +10,7 @@ on:
       kernel_ref:
         description: "Branch / tag"
         required: false
-        default: "lineage-24.0"
+        default: "lineage-ksu"
       defconfig:
         description: "Defconfig trong arch/arm64/configs/"
         required: true
@@ -34,7 +34,14 @@ jobs:
 
       - name: Clone & strip FinaSU / KSU / SUSFS hooks
         run: |
-          git clone --depth=1 --branch "${{ github.event.inputs.kernel_ref }}" "${{ github.event.inputs.kernel_repo }}" kernel_src
+          REF="${{ github.event.inputs.kernel_ref }}"
+          REPO="${{ github.event.inputs.kernel_repo }}"
+          if [ -n "$REF" ] && git ls-remote --heads "$REPO" "refs/heads/$REF" | grep -q .; then
+            git clone --depth=1 --branch "$REF" "$REPO" kernel_src
+          else
+            echo "Branch '$REF' khong ton tai, clone nhanh mac dinh..."
+            git clone --depth=1 "$REPO" kernel_src
+          fi
           cd kernel_src
           rm -rf FinaSU KernelSU KernelSU-Next drivers/kernelsu drivers/finasu .gitmodules \
             .git/modules/FinaSU* .git/modules/KernelSU* .git/modules/KazeSU* || true
