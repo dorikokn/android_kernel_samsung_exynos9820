@@ -1,0 +1,149 @@
+name: Build Beyondx Image (No-Root, Optimized RAM, Low-RAM)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "Repo kernel Exynos 9820"
+        required: true
+        default: "https://github.com/dorikokn/android_kernel_samsung_exynos9820.git"
+      kernel_ref:
+        description: "Branch / tag"
+        required: false
+        default: "lineage-24.0"
+      defconfig:
+        description: "Defconfig trong arch/arm64/configs/"
+        required: true
+        default: "exynos9820-beyondx_defconfig"
+      max_jobs:
+        description: "Gioi han luong compile chong OOM"
+        required: true
+        default: "4"
+
+concurrency:
+  group: beyondx-noroot-optram-${{ github.event.inputs.defconfig }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout workflow repo
+        uses: actions/checkout@v4
+
+      - name: Clone & strip FinaSU / KSU / SUSFS hooks
+        run: |
+          git clone --depth=1 --branch "${{ github.event.inputs.kernel_ref }}" "${{ github.event.inputs.kernel_repo }}" kernel_src
+          cd kernel_src
+          rm -rf FinaSU KernelSU KernelSU-Next drivers/kernelsu drivers/finasu .gitmodules \
+            .git/modules/FinaSU* .git/modules/KernelSU* .git/modules/KazeSU* || true
+          python3 - << 'PY'
+          keywords = ("kernelsu", "kazesu", "finasu", "drivers/kernelsu", "drivers/finasu")
+          for path in ("drivers/Kconfig", "drivers/Makefile", "kernel/Kconfig", "fs/Kconfig", "Makefile"):
+              try:
+                  txt = open(path, "r", errors="ignore").read()
+                  lines = [l for l in txt.splitlines() if not any(k in l.lower() for k in keywords)]
+                  open(path, "w").write("\n".join(lines) + "\n")
+              except FileNotFoundError:
+                  pass
+          PY
+
+      - name: Free RAM/disk & install deps
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo apt-get clean
+          sudo apt-get update
+          DEBIAN_FRONTEND=noninteractive sudo apt-get install -yq \
+            bc bison build-essential ccache clang llvm lld cpio curl flex git \
+            kmod libelf-dev libssl-dev lz4 openssl python3 rsync tar unzip zip \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: Ensure LLVM binutils symlinks
+        run: |
+          mkdir -p "$RUNNER_TEMP/llvm-bin"
+          for tool in ar nm objcopy objdump readelf ranlib strip; do
+            if ! command -v "llvm-$tool" >/dev/null 2>&1; then
+              found=$(compgen -c "llvm-$tool-" | head -n 1 || true)
+              if [ -n "$found" ] && command -v "$found" >/dev/null 2>&1; then
+                ln -sf "$(command -v "$found")" "$RUNNER_TEMP/llvm-bin/llvm-$tool"
+              fi
+            fi
+          done
+          echo "$RUNNER_TEMP/llvm-bin" >> "$GITHUB_PATH"
+
+      - name: Setup ccache (2G)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: beyondx-noroot-optram-ccache-${{ github.event.inputs.defconfig }}-${{ github.run_id }}
+          restore-keys: |
+            beyondx-noroot-optram-ccache-${{ github.event.inputs.defconfig }}-
+
+      - name: Env low-RAM
+        run: |
+          JOBS="${{ github.event.inputs.max_jobs }}"
+          [ "$JOBS" -gt 0 ] 2>/dev/null || JOBS=4
+          echo "JOBS=$JOBS" >> "$GITHUB_ENV"
+          echo "ARCH=arm64" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=$HOME/.cache/ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=2G" >> "$GITHUB_ENV"
+          echo "KCFLAGS=-O2" >> "$GITHUB_ENV"
+          echo "/usr/lib/ccache" >> "$GITHUB_PATH"
+
+      - name: Config non-root & optimize RAM
+        working-directory: kernel_src
+        run: |
+          DEFCONFIG="${{ github.event.inputs.defconfig }}"
+          make -j"$JOBS" O=out "$DEFCONFIG"
+          ./scripts/config --file out/.config \
+            -d KSU -d KSU_NEXT -d KSU_MANUAL_HOOK -d KSU_DEBUG -d KAZESU \
+            -d FINASU -d KSU_SUSFS -d SUSFS \
+            -d DEBUG_FS -d FTRACE_SYSCALLS -d PROVE_LOCKING -d SCHED_DEBUG \
+            -d SLUB_DEBUG -d SLUB_DEBUG_ON -d PAGE_OWNER -d DEBUG_KMEMLEAK \
+            -d DEBUG_INFO -d KALLSYMS_ALL -d FRAME_POINTER \
+            -e SWAP -e COMPACTION -e MIGRATION \
+            -e ZRAM -e ZSMALLOC -e CRYPTO_ZSTD -e CRYPTO_LZ4 \
+            -e ZRAM_DEF_COMP_ZSTD -e ZRAM_WRITEBACK \
+            -e SCHED_BORE -e LRU_GEN -e LRU_GEN_ENABLED \
+            -e TCP_CONG_ADVANCED -e TCP_CONG_BBR -e DEFAULT_BBR \
+            -e NET_SCH_FQ_CODEL || true
+          make -j"$JOBS" O=out olddefconfig
+          grep -qE "CONFIG_(KSU|KSU_NEXT|KSU_MANUAL_HOOK|KAZESU|FINASU)=y" out/.config && exit 1 || true
+
+      - name: Build Image
+        working-directory: kernel_src
+        run: |
+          if make -j"$JOBS" O=out LLVM=1 LLVM_IAS=1; then
+            true
+          else
+            echo "LLVM build failed, retrying cleanly with aarch64-linux-gnu toolchain..."
+            rm -rf out
+            DEFCONFIG="${{ github.event.inputs.defconfig }}"
+            make -j"$JOBS" O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- "$DEFCONFIG"
+            ./scripts/config --file out/.config \
+              -d KSU -d KSU_NEXT -d KSU_MANUAL_HOOK -d KSU_DEBUG -d KAZESU \
+              -d FINASU -d KSU_SUSFS -d SUSFS \
+              -d DEBUG_FS -d FTRACE_SYSCALLS -d PROVE_LOCKING -d SCHED_DEBUG \
+              -d SLUB_DEBUG -d SLUB_DEBUG_ON -d PAGE_OWNER -d DEBUG_KMEMLEAK \
+              -d DEBUG_INFO -d KALLSYMS_ALL -d FRAME_POINTER \
+              -e SWAP -e COMPACTION -e MIGRATION \
+              -e ZRAM -e ZSMALLOC -e CRYPTO_ZSTD -e CRYPTO_LZ4 \
+              -e ZRAM_DEF_COMP_ZSTD -e ZRAM_WRITEBACK \
+              -e SCHED_BORE -e LRU_GEN -e LRU_GEN_ENABLED \
+              -e TCP_CONG_ADVANCED -e TCP_CONG_BBR -e DEFAULT_BBR \
+              -e NET_SCH_FQ_CODEL || true
+            make -j"$JOBS" O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+            make -j"$JOBS" O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+          fi
+          mkdir -p ../dist
+          cp out/arch/arm64/boot/Image ../dist/Image
+          ls -lh ../dist/Image
+
+      - name: Upload Image
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: beyondx-kernel-Image
+          path: dist/Image
+          retention-days: 7
