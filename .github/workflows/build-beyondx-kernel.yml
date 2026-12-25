@@ -46,12 +46,62 @@ jobs:
           rm -rf FinaSU KernelSU KernelSU-Next drivers/kernelsu drivers/finasu .gitmodules \
             .git/modules/FinaSU* .git/modules/KernelSU* .git/modules/KazeSU* || true
           python3 - << 'PY'
+          import re
+
           keywords = ("kernelsu", "kazesu", "finasu", "drivers/kernelsu", "drivers/finasu")
+
+          def strip_blocks(text: str) -> str:
+              lines = text.splitlines()
+              out = []
+              skip_indent = None
+              for line in lines:
+                  stripped = line.lstrip()
+                  indent = len(line) - len(stripped)
+                  low = stripped.lower()
+
+                  if skip_indent is not None:
+                      if indent <= skip_indent and (
+                          low.startswith(("endif", "endmenu", "config ", "menuconfig ", "menu ", "source "))
+                          or stripped == ""
+                      ):
+                          skip_indent = None
+                      else:
+                          continue
+
+                  if any(k in low for k in keywords):
+                      if low.startswith(("menu ", "menuconfig ", "config ", "if ")):
+                          skip_indent = indent
+                      continue
+                  out.append(line)
+
+              text_out = "\n".join(out)
+              menu_open = len(re.findall(r'^\s*menu\b', text_out, re.M))
+              menu_close = len(re.findall(r'^\s*endmenu\b', text_out, re.M))
+              if menu_open > menu_close:
+                  text_out += "\n" + ("endmenu\n" * (menu_open - menu_close))
+              elif menu_close > menu_open:
+                  for _ in range(menu_close - menu_open):
+                      text_out = re.sub(r'^\s*endmenu\b[^\n]*\n?', '', text_out, count=1, flags=re.M)
+
+              if_open = len(re.findall(r'^\s*if\b', text_out, re.M))
+              if_close = len(re.findall(r'^\s*endif\b', text_out, re.M))
+              if if_open > if_close:
+                  text_out += "\n" + ("endif\n" * (if_open - if_close))
+              elif if_close > if_open:
+                  for _ in range(if_close - if_open):
+                      text_out = re.sub(r'^\s*endif\b[^\n]*\n?', '', text_out, count=1, flags=re.M)
+
+              return text_out.rstrip() + "\n"
+
           for path in ("drivers/Kconfig", "drivers/Makefile", "kernel/Kconfig", "fs/Kconfig", "Makefile"):
               try:
-                  txt = open(path, "r", errors="ignore").read()
-                  lines = [l for l in txt.splitlines() if not any(k in l.lower() for k in keywords)]
-                  open(path, "w").write("\n".join(lines) + "\n")
+                  with open(path, "r", errors="ignore") as f:
+                      src = f.read()
+                  cleaned = strip_blocks(src) if path.endswith("Kconfig") else "\n".join(
+                      l for l in src.splitlines() if not any(k in l.lower() for k in keywords)
+                  ) + "\n"
+                  with open(path, "w") as f:
+                      f.write(cleaned)
               except FileNotFoundError:
                   pass
           PY
